@@ -404,6 +404,48 @@ enum ListEntry {
     Terminal(TerminalEntry),
 }
 
+/// Payload carried while dragging a project header to reorder its group.
+#[derive(Clone)]
+struct DraggedProjectGroup {
+    key: ProjectGroupKey,
+}
+
+/// The visual shown under the cursor while dragging a project group.
+struct DraggedProjectGroupView {
+    label: SharedString,
+}
+
+impl Render for DraggedProjectGroupView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A clean elevated card (shadow + raised surface) that floats under the
+        // cursor while reordering, in the spirit of Notion/Linear.
+        //
+        // GPUI paints this preview's root at the grabbed header's origin, so a
+        // leading icon would push the title right and make the text jump under
+        // the cursor. Margin/inset on the root is ignored, so the visible card
+        // is a child shifted left via relative positioning. Header and card
+        // share `border(1) + pl_2`, so those cancel and only the leading region
+        // matters: 14px (IconSize::Small) + 4px gap = 18px. This keeps the
+        // title in the exact pixel position it occupied when grabbed, with the
+        // icon tucked into the gutter to its left.
+        div().child(
+            h_flex()
+                .relative()
+                .left(px(-18.))
+                .elevation_2(cx)
+                .gap(px(4.))
+                .px_2()
+                .py_1()
+                .child(
+                    Icon::new(IconName::ChevronUpDown)
+                        .size(IconSize::Small)
+                        .color(Color::Muted),
+                )
+                .child(Label::new(self.label.clone())),
+        )
+    }
+}
+
 #[derive(Clone)]
 enum ActivatableEntry {
     Thread {
@@ -2307,6 +2349,10 @@ impl Sidebar {
     ) -> AnyElement {
         let host = key.host();
 
+        // Captured before `label` is shadowed into an element below; used as the
+        // text of the drag preview when reordering project groups.
+        let drag_label = label.clone();
+
         let has_filter = self.has_filter_query(cx);
 
         let id_prefix = if is_sticky { "sticky-" } else { "" };
@@ -2363,9 +2409,80 @@ impl Sidebar {
                 })
         };
 
+        let multi_workspace = self.multi_workspace.clone();
+        let total_groups = multi_workspace
+            .upgrade()
+            .map(|mw| mw.read(cx).project_group_keys().len())
+            .unwrap_or(0);
+        // Drag-to-reorder is offered only when an explicit order is meaningful:
+        // not while filtering, and only with more than one group. The sticky
+        // header is a floating duplicate, so it is never a drag source/target.
+        let can_reorder = !has_filter && total_groups >= 2 && !is_sticky;
+
         let header = h_flex()
             .id(id)
             .group(&group_name)
+            .when(can_reorder, |this| {
+                let drag_label = drag_label.clone();
+                let drop_indicator_mw = multi_workspace.clone();
+                let drag_over_key = key.clone();
+                let drop_key = key.clone();
+                this.on_drag(
+                    DraggedProjectGroup { key: key.clone() },
+                    move |_, _, _, cx| {
+                        cx.new(|_| DraggedProjectGroupView {
+                            label: drag_label.clone(),
+                        })
+                    },
+                )
+                .drag_over::<DraggedProjectGroup>(move |style, dragged, _window, cx| {
+                    let Some(mw) = drop_indicator_mw.upgrade() else {
+                        return style;
+                    };
+                    let keys = mw.read(cx).project_group_keys();
+                    let from = keys.iter().position(|k| *k == dragged.key);
+                    let to = keys.iter().position(|k| *k == drag_over_key);
+                    match (from, to) {
+                        (Some(from), Some(to)) if from != to => {
+                            // Zero the header's base 1px box border first so only
+                            // the single edge below reads as an insertion line,
+                            // rather than a full outline around the header.
+                            let style = style
+                                .border_0()
+                                .border_color(cx.theme().colors().drop_target_border);
+                            // Dropping a group that came from above lands it below
+                            // this header; from below lands it above.
+                            if from < to {
+                                style.border_b_2()
+                            } else {
+                                style.border_t_2()
+                            }
+                        }
+                        _ => style,
+                    }
+                })
+                .on_drop(cx.listener(
+                    move |this, dragged: &DraggedProjectGroup, _window, cx| {
+                        if dragged.key == drop_key {
+                            return;
+                        }
+                        let Some(mw) = this.multi_workspace.upgrade() else {
+                            return;
+                        };
+                        let target_index = mw
+                            .read(cx)
+                            .project_group_keys()
+                            .iter()
+                            .position(|k| *k == drop_key);
+                        if let Some(target_index) = target_index {
+                            mw.update(cx, |mw, cx| {
+                                mw.move_project_group_to_index(&dragged.key, target_index, cx);
+                            });
+                        }
+                    },
+                ))
+                .tooltip(Tooltip::text("Drag to reorder"))
+            })
             .when(!has_filter, |this| this.cursor_pointer())
             .relative()
             .h(Tab::content_height(cx))

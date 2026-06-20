@@ -903,6 +903,35 @@ impl MultiWorkspace {
         true
     }
 
+    /// Moves the project group identified by `key` so that it occupies
+    /// `target_index` in the ordered project group list. Supports arbitrary
+    /// (non-adjacent) moves, which is what drag-and-drop reordering needs.
+    /// `target_index` is clamped to the valid range. Returns `true` if the
+    /// order actually changed.
+    pub fn move_project_group_to_index(
+        &mut self,
+        key: &ProjectGroupKey,
+        target_index: usize,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(from) = self.project_groups.iter().position(|group| group.key == *key) else {
+            return false;
+        };
+        // `from` was found, so there is at least one group and `len() - 1` is in
+        // range. Clamping here also keeps the subsequent `insert` valid after the
+        // `remove` below.
+        let target_index = target_index.min(self.project_groups.len() - 1);
+        if from == target_index {
+            return false;
+        }
+        let group = self.project_groups.remove(from);
+        self.project_groups.insert(target_index, group);
+        cx.emit(MultiWorkspaceEvent::ProjectGroupsChanged);
+        self.serialize(cx);
+        cx.notify();
+        true
+    }
+
     pub fn workspaces_for_project_group(
         &self,
         key: &ProjectGroupKey,
