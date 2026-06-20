@@ -1067,3 +1067,123 @@ async fn test_remove_project_group_with_remote_neighbor_does_not_create_local_wo
         }
     });
 }
+
+fn local_group_key(path: &str) -> ProjectGroupKey {
+    ProjectGroupKey::new(None, PathList::new(&[PathBuf::from(path)]))
+}
+
+#[gpui::test]
+async fn test_move_project_group_to_index_reorders_groups(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    let project = Project::test(fs, [], cx).await;
+
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+
+    let key_a = local_group_key("/project_a");
+    let key_b = local_group_key("/project_b");
+    let key_c = local_group_key("/project_c");
+    let key_d = local_group_key("/project_d");
+
+    multi_workspace.update(cx, |mw, _cx| {
+        for key in [&key_a, &key_b, &key_c, &key_d] {
+            mw.test_add_project_group(ProjectGroup {
+                key: key.clone(),
+                workspaces: Vec::new(),
+                expanded: true,
+            });
+        }
+    });
+
+    multi_workspace.read_with(cx, |mw, _cx| {
+        assert_eq!(
+            mw.project_group_keys(),
+            vec![key_a.clone(), key_b.clone(), key_c.clone(), key_d.clone()],
+            "test setup should preserve insertion order"
+        );
+    });
+
+    // Move A (index 0) down so it occupies index 2: it lands after C.
+    let changed =
+        multi_workspace.update(cx, |mw, cx| mw.move_project_group_to_index(&key_a, 2, cx));
+    assert!(changed, "moving A to a new index should report a change");
+    multi_workspace.read_with(cx, |mw, _cx| {
+        assert_eq!(
+            mw.project_group_keys(),
+            vec![key_b.clone(), key_c.clone(), key_a.clone(), key_d.clone()],
+            "moving down should drop the group after the target index"
+        );
+    });
+
+    // Move D (now index 3) up to index 0.
+    let changed =
+        multi_workspace.update(cx, |mw, cx| mw.move_project_group_to_index(&key_d, 0, cx));
+    assert!(changed, "moving D to the front should report a change");
+    multi_workspace.read_with(cx, |mw, _cx| {
+        assert_eq!(
+            mw.project_group_keys(),
+            vec![key_d.clone(), key_b.clone(), key_c.clone(), key_a.clone()],
+            "moving up should drop the group at the target index"
+        );
+    });
+}
+
+#[gpui::test]
+async fn test_move_project_group_to_index_noop_and_bounds(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    let project = Project::test(fs, [], cx).await;
+
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+
+    let key_a = local_group_key("/project_a");
+    let key_b = local_group_key("/project_b");
+    let key_c = local_group_key("/project_c");
+
+    multi_workspace.update(cx, |mw, _cx| {
+        for key in [&key_a, &key_b, &key_c] {
+            mw.test_add_project_group(ProjectGroup {
+                key: key.clone(),
+                workspaces: Vec::new(),
+                expanded: true,
+            });
+        }
+    });
+
+    // Moving a group to the index it already occupies is a no-op.
+    let changed =
+        multi_workspace.update(cx, |mw, cx| mw.move_project_group_to_index(&key_b, 1, cx));
+    assert!(!changed, "moving a group to its current index should be a no-op");
+    multi_workspace.read_with(cx, |mw, _cx| {
+        assert_eq!(
+            mw.project_group_keys(),
+            vec![key_a.clone(), key_b.clone(), key_c.clone()],
+        );
+    });
+
+    // An unknown key changes nothing.
+    let unknown = local_group_key("/does_not_exist");
+    let changed =
+        multi_workspace.update(cx, |mw, cx| mw.move_project_group_to_index(&unknown, 0, cx));
+    assert!(!changed, "an unknown key should not reorder anything");
+    multi_workspace.read_with(cx, |mw, _cx| {
+        assert_eq!(
+            mw.project_group_keys(),
+            vec![key_a.clone(), key_b.clone(), key_c.clone()],
+        );
+    });
+
+    // An out-of-range target index clamps to the last position.
+    let changed =
+        multi_workspace.update(cx, |mw, cx| mw.move_project_group_to_index(&key_a, 99, cx));
+    assert!(changed, "an out-of-range index should clamp and still move");
+    multi_workspace.read_with(cx, |mw, _cx| {
+        assert_eq!(
+            mw.project_group_keys(),
+            vec![key_b.clone(), key_c.clone(), key_a.clone()],
+            "clamped move should place the group at the end"
+        );
+    });
+}
