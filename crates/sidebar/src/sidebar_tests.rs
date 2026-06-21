@@ -1117,6 +1117,7 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
                 highlight_positions: Vec::new(),
                 worktrees: Vec::new(),
                 diff_stats: DiffStats::default(),
+                group_key: ProjectGroupKey::new(None, expanded_path.clone()),
             })),
             // Active thread with Running status
             ListEntry::Thread(Arc::new(ThreadEntry {
@@ -1144,6 +1145,7 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
                 highlight_positions: Vec::new(),
                 worktrees: Vec::new(),
                 diff_stats: DiffStats::default(),
+                group_key: ProjectGroupKey::new(None, expanded_path.clone()),
             })),
             // Active thread with Error status
             ListEntry::Thread(Arc::new(ThreadEntry {
@@ -1171,6 +1173,7 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
                 highlight_positions: Vec::new(),
                 worktrees: Vec::new(),
                 diff_stats: DiffStats::default(),
+                group_key: ProjectGroupKey::new(None, expanded_path.clone()),
             })),
             // Thread with WaitingForConfirmation status, not active
             // remote_connection: None,
@@ -1199,6 +1202,7 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
                 highlight_positions: Vec::new(),
                 worktrees: Vec::new(),
                 diff_stats: DiffStats::default(),
+                group_key: ProjectGroupKey::new(None, expanded_path.clone()),
             })),
             // Background thread that completed (should show notification)
             // remote_connection: None,
@@ -1227,6 +1231,7 @@ async fn test_visible_entries_as_strings(cx: &mut TestAppContext) {
                 highlight_positions: Vec::new(),
                 worktrees: Vec::new(),
                 diff_stats: DiffStats::default(),
+                group_key: ProjectGroupKey::new(None, expanded_path.clone()),
             })),
             // Collapsed project header
             ListEntry::ProjectHeader {
@@ -14871,4 +14876,59 @@ fn test_split_leading_icon_char() {
     assert_eq!(icon.as_ref(), "#");
     assert_eq!(trimmed.as_ref(), "abc");
     assert_eq!(positions, vec![0, 1]);
+}
+
+fn at(secs: i64) -> DateTime<Utc> {
+    DateTime::<Utc>::from_timestamp(secs, 0).unwrap()
+}
+
+#[test]
+fn test_ordered_entry_indices_no_manual_order_is_recency() {
+    // Newest first, no manual order.
+    let keys = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+    let times = vec![at(10), at(30), at(20)];
+    assert_eq!(ordered_entry_indices(&keys, &times, &[]), vec![1, 2, 0]);
+}
+
+#[test]
+fn test_ordered_entry_indices_full_manual_order_is_respected() {
+    // Every entry placed: order follows manual_order, ignoring recency.
+    let keys = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+    let times = vec![at(10), at(30), at(20)];
+    let manual = vec!["c".to_string(), "a".to_string(), "b".to_string()];
+    // c=2, a=0, b=1
+    assert_eq!(ordered_entry_indices(&keys, &times, &manual), vec![2, 0, 1]);
+}
+
+#[test]
+fn test_ordered_entry_indices_new_entries_float_to_top() {
+    // a,b are placed; n1,n2 are new (unplaced) and should sort to the top by
+    // recency, above the manually-ordered a,b.
+    let keys = vec![
+        "a".to_string(),
+        "b".to_string(),
+        "n1".to_string(),
+        "n2".to_string(),
+    ];
+    let times = vec![at(10), at(11), at(50), at(60)];
+    let manual = vec!["a".to_string(), "b".to_string()];
+    // unplaced by recency desc: n2(3), n1(2); then placed: a(0), b(1)
+    assert_eq!(
+        ordered_entry_indices(&keys, &times, &manual),
+        vec![3, 2, 0, 1]
+    );
+}
+
+#[test]
+fn test_ordered_entry_indices_ignores_unknown_ids_and_is_stable() {
+    // "ghost" is in manual_order but not present; ignored. Equal times keep
+    // input order (stable).
+    let keys = vec!["a".to_string(), "b".to_string()];
+    let times = vec![at(42), at(42)];
+    let manual = vec!["a".to_string(), "ghost".to_string(), "b".to_string()];
+    // a placed at 0, b placed at 2 -> [a, b]
+    assert_eq!(ordered_entry_indices(&keys, &times, &manual), vec![0, 1]);
+
+    // Both unplaced with equal times -> stable input order.
+    assert_eq!(ordered_entry_indices(&keys, &times, &[]), vec![0, 1]);
 }
