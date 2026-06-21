@@ -232,6 +232,54 @@ impl ThreadEntryWorkspace {
     }
 }
 
+/// Returns indices into `keys`/`display_times` in final sidebar display order
+/// for one project group, honoring a manual order.
+///
+/// Entries whose key is NOT in `manual_order` (new, never hand-placed) come
+/// first, newest-first by display time. Entries whose key IS in `manual_order`
+/// follow, in `manual_order`'s order. Keys in `manual_order` that aren't present
+/// are ignored. The sort is stable, so equal display times keep input order.
+///
+/// `keys[i]` is the stable id key-string of the entry whose recency is
+/// `display_times[i]`.
+fn ordered_entry_indices(
+    keys: &[String],
+    display_times: &[DateTime<Utc>],
+    manual_order: &[String],
+) -> Vec<usize> {
+    let position: HashMap<&str, usize> = manual_order
+        .iter()
+        .enumerate()
+        .map(|(index, key)| (key.as_str(), index))
+        .collect();
+
+    let mut indices: Vec<usize> = (0..keys.len()).collect();
+    indices.sort_by(|&a, &b| {
+        let position_a = position.get(keys[a].as_str()).copied();
+        let position_b = position.get(keys[b].as_str()).copied();
+        match (position_a, position_b) {
+            // Both new: newest first.
+            (None, None) => display_times[b].cmp(&display_times[a]),
+            // New entries float above manually-placed ones.
+            (None, Some(_)) => Ordering::Less,
+            (Some(_), None) => Ordering::Greater,
+            // Both placed: follow the manual order.
+            (Some(index_a), Some(index_b)) => index_a.cmp(&index_b),
+        }
+    });
+    indices
+}
+
+/// The stable id key-string used to track a thread/terminal sidebar entry in a
+/// project group's manual order. Project headers never participate in ordering.
+fn entry_order_key(entry: &ListEntry) -> String {
+    match entry {
+        ListEntry::Thread(thread) => thread.metadata.thread_id.to_key_string(),
+        ListEntry::Terminal(terminal) => terminal.metadata.terminal_id.to_key_string(),
+        ListEntry::ProjectHeader { .. } => String::new(),
+    }
+}
+
 /// If the title begins with a decorative prefix (such as a leading emoji,
 /// spinner glyph, or symbol the agent prefixed the title with), splits that
 /// prefix off so a single representative glyph can be displayed in place of the
@@ -359,6 +407,9 @@ struct ThreadEntry {
     highlight_positions: Vec<usize>,
     worktrees: Vec<ThreadItemWorktreeInfo>,
     diff_stats: DiffStats,
+    /// The project group this thread is shown under. Used to scope drag-reorder
+    /// to a single group (no cross-group moves).
+    group_key: ProjectGroupKey,
 }
 
 #[derive(Clone)]
@@ -368,6 +419,55 @@ struct TerminalEntry {
     worktrees: Vec<ThreadItemWorktreeInfo>,
     has_notification: bool,
     highlight_positions: Vec<usize>,
+    /// The project group this terminal is shown under. Used to scope
+    /// drag-reorder to a single group (no cross-group moves).
+    group_key: ProjectGroupKey,
+}
+
+/// Payload carried while dragging a sidebar entry (thread or terminal) to
+/// reorder it within its project group.
+#[derive(Clone)]
+struct DraggedSidebarEntry {
+    /// Stable id key-string of the dragged entry.
+    key: String,
+    /// The dragged entry's project group; drops are ignored across groups.
+    group: ProjectGroupKey,
+    /// The dragged entry's flat index in `contents.entries`, for the
+    /// top/bottom insertion-line direction.
+    ix: usize,
+    title: SharedString,
+}
+
+/// The clean elevated card shown under the cursor while dragging an entry.
+struct DraggedSidebarEntryView {
+    title: SharedString,
+}
+
+impl Render for DraggedSidebarEntryView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // GPUI paints this card at the grabbed row's origin, so to keep the title
+        // in the exact pixel position it had in the row we mirror the row's
+        // leading layout (`ThreadItem`: py_1 + px_1p5 + a size-4 icon container +
+        // gap_1p5). The reorder icon then lands where the row's icon was and the
+        // title doesn't shift.
+        h_flex()
+            .py_1()
+            .px_1p5()
+            .gap_1p5()
+            .elevation_2(cx)
+            .child(
+                h_flex()
+                    .size_4()
+                    .flex_none()
+                    .justify_center()
+                    .child(
+                        Icon::new(IconName::ChevronUpDown)
+                            .size(IconSize::Small)
+                            .color(Color::Muted),
+                    ),
+            )
+            .child(Label::new(self.title.clone()))
+    }
 }
 
 impl ThreadEntry {
@@ -1501,6 +1601,7 @@ impl Sidebar {
                         worktrees,
                         has_notification,
                         highlight_positions: Vec::new(),
+                        group_key: group_key.clone(),
                     }
                 };
 
@@ -1616,6 +1717,7 @@ impl Sidebar {
                             highlight_positions: Vec::new(),
                             worktrees,
                             diff_stats: DiffStats::default(),
+                            group_key: group_key.clone(),
                         })
                     };
 
@@ -1927,10 +2029,13 @@ impl Sidebar {
                     has_threads,
                 });
 
+                // While filtering, show matches by recency (no manual order):
+                // reordering is disabled in the filtered view.
                 Self::push_entries_by_display_time(
                     &mut entries,
                     matched_terminals,
                     matched_threads,
+                    &[],
                     &mut current_session_ids,
                     &mut current_thread_ids,
                 );
@@ -1981,6 +2086,7 @@ impl Sidebar {
                     &mut entries,
                     terminals,
                     threads,
+                    mw.group_entry_order(group_key),
                     &mut current_session_ids,
                     &mut current_thread_ids,
                 );
@@ -5876,6 +5982,7 @@ impl Sidebar {
         entries: &mut Vec<ListEntry>,
         terminals: Vec<TerminalEntry>,
         threads: Vec<Arc<ThreadEntry>>,
+        manual_order: &[String],
         current_session_ids: &mut HashSet<acp::SessionId>,
         current_thread_ids: &mut HashSet<agent_ui::ThreadId>,
     ) {
@@ -5890,13 +5997,24 @@ impl Sidebar {
             }
         }
 
-        let row_entries = terminals
+        let row_entries: Vec<ListEntry> = terminals
             .into_iter()
             .map(ListEntry::Terminal)
             .chain(threads.into_iter().map(ListEntry::Thread))
-            .sorted_by_key(|right| std::cmp::Reverse(display_time(right)));
+            .collect();
 
-        for entry in row_entries {
+        // Apply the group's manual order (if any); entries with no manual
+        // position fall back to recency and float to the top.
+        let keys: Vec<String> = row_entries.iter().map(entry_order_key).collect();
+        let times: Vec<DateTime<Utc>> = row_entries.iter().map(display_time).collect();
+        let order = ordered_entry_indices(&keys, &times, manual_order);
+
+        let mut row_entries: Vec<Option<ListEntry>> =
+            row_entries.into_iter().map(Some).collect();
+        for index in order {
+            let Some(entry) = row_entries[index].take() else {
+                continue;
+            };
             if let ListEntry::Thread(thread) = &entry {
                 if let Some(session_id) = &thread.metadata.session_id {
                     current_session_ids.insert(session_id.clone());
@@ -6268,6 +6386,123 @@ impl Sidebar {
         window.focus(&focus, cx);
     }
 
+    /// Wraps a thread/terminal row so it can be dragged to reorder within its
+    /// project group. Disabled while a search filter is active.
+    fn make_entry_draggable(
+        &self,
+        ix: usize,
+        entry_key: String,
+        group_key: ProjectGroupKey,
+        title: SharedString,
+        row: AnyElement,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if self.has_filter_query(cx) {
+            return row;
+        }
+        let target_group = group_key.clone();
+        div()
+            .id(SharedString::from(format!("entry-drag-{ix}")))
+            .w_full()
+            .on_drag(
+                DraggedSidebarEntry {
+                    key: entry_key,
+                    group: group_key,
+                    ix,
+                    title,
+                },
+                move |dragged, _, _, cx| {
+                    cx.new(|_| DraggedSidebarEntryView {
+                        title: dragged.title.clone(),
+                    })
+                },
+            )
+            .drag_over::<DraggedSidebarEntry>(move |style, dragged, _window, cx| {
+                // Only show an insertion line for entries from the same group.
+                if dragged.group != target_group {
+                    return style;
+                }
+                let style = style
+                    .border_0()
+                    .border_color(cx.theme().colors().drop_target_border);
+                // Dragged from above => lands below this row; from below => above.
+                if dragged.ix < ix {
+                    style.border_b_2()
+                } else {
+                    style.border_t_2()
+                }
+            })
+            .on_drop(
+                cx.listener(move |this, dragged: &DraggedSidebarEntry, _window, cx| {
+                    this.handle_entry_drop(dragged, ix, cx);
+                }),
+            )
+            .child(row)
+            .into_any_element()
+    }
+
+    /// Reorders the dropped entry within its project group and persists the new
+    /// order. Cross-group drops and drops onto the same entry are ignored.
+    fn handle_entry_drop(
+        &mut self,
+        dragged: &DraggedSidebarEntry,
+        target_ix: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target_entry) = self.contents.entries.get(target_ix) else {
+            return;
+        };
+        let target_group = match target_entry {
+            ListEntry::Thread(thread) => thread.group_key.clone(),
+            ListEntry::Terminal(terminal) => terminal.group_key.clone(),
+            ListEntry::ProjectHeader { .. } => return,
+        };
+        if dragged.group != target_group {
+            return;
+        }
+        let target_key = entry_order_key(target_entry);
+        if target_key == dragged.key {
+            return;
+        }
+
+        // Snapshot the group's current visible entry order, then move the
+        // dragged entry into the target's slot (the same rule tab reordering
+        // uses). The full snapshot becomes the group's manual order.
+        let mut keys: Vec<String> = Vec::new();
+        let mut target_position = None;
+        for entry in &self.contents.entries {
+            let in_group = match entry {
+                ListEntry::Thread(thread) => thread.group_key == target_group,
+                ListEntry::Terminal(terminal) => terminal.group_key == target_group,
+                ListEntry::ProjectHeader { .. } => false,
+            };
+            if !in_group {
+                continue;
+            }
+            let key = entry_order_key(entry);
+            if key == target_key {
+                target_position = Some(keys.len());
+            }
+            keys.push(key);
+        }
+
+        let (Some(from), Some(to)) = (keys.iter().position(|k| k == &dragged.key), target_position)
+        else {
+            return;
+        };
+        if from == to {
+            return;
+        }
+        let key = keys.remove(from);
+        keys.insert(to, key);
+
+        if let Some(multi_workspace) = self.multi_workspace.upgrade() {
+            multi_workspace.update(cx, |multi_workspace, cx| {
+                multi_workspace.set_group_entry_order(&target_group, keys, cx);
+            });
+        }
+    }
+
     fn render_thread(
         &self,
         ix: usize,
@@ -6279,6 +6514,7 @@ impl Sidebar {
         let has_notification = self.contents.is_thread_notified(&thread.metadata.thread_id);
 
         let title: SharedString = thread.metadata.display_title();
+        let drag_title = title.clone();
         let metadata = thread.metadata.clone();
         let thread_workspace = thread.workspace.clone();
 
@@ -6521,7 +6757,7 @@ impl Sidebar {
         let can_open_as_markdown = thread.is_live || is_zed_thread;
         let folder_paths = thread.metadata.folder_paths().clone();
 
-        right_click_menu(context_menu_id)
+        let row = right_click_menu(context_menu_id)
             .trigger(move |_, _, _| thread_item)
             .menu({
                 let thread_id = thread.metadata.thread_id;
@@ -6627,7 +6863,15 @@ impl Sidebar {
                     })
                 }
             })
-            .into_any_element()
+            .into_any_element();
+        self.make_entry_draggable(
+            ix,
+            thread.metadata.thread_id.to_key_string(),
+            thread.group_key.clone(),
+            drag_title,
+            row,
+            cx,
+        )
     }
 
     fn render_terminal(
@@ -6660,8 +6904,9 @@ impl Sidebar {
                 Some((icon_char, title, positions)) => (Some(icon_char), title, positions),
                 None => (None, display_title, terminal.highlight_positions.clone()),
             };
+        let drag_title = title.clone();
 
-        ThreadItem::new(id, title)
+        let row = ThreadItem::new(id, title)
             .base_bg(sidebar_bg)
             .icon(IconName::Terminal)
             .when_some(icon_char, |this, icon_char| this.icon_char(icon_char))
@@ -6715,7 +6960,15 @@ impl Sidebar {
                     );
                 }
             }))
-            .into_any_element()
+            .into_any_element();
+        self.make_entry_draggable(
+            ix,
+            terminal.metadata.terminal_id.to_key_string(),
+            terminal.group_key.clone(),
+            drag_title,
+            row,
+            cx,
+        )
     }
 
     fn render_filter_input(&self, cx: &mut Context<Self>) -> impl IntoElement {

@@ -275,6 +275,7 @@ pub struct ProjectGroup {
 pub struct SerializedProjectGroupState {
     pub key: ProjectGroupKey,
     pub expanded: bool,
+    pub entry_order: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -282,6 +283,9 @@ pub struct ProjectGroupState {
     pub key: ProjectGroupKey,
     pub expanded: bool,
     pub last_active_workspace: Option<WeakEntity<Workspace>>,
+    /// Manual ordering of this group's sidebar entries, as opaque entry id
+    /// key-strings (thread/terminal ids). Empty means "order by recency".
+    pub entry_order: Vec<String>,
 }
 
 pub struct MultiWorkspace {
@@ -649,6 +653,7 @@ impl MultiWorkspace {
                 key,
                 expanded: true,
                 last_active_workspace: None,
+                entry_order: Vec::new(),
             },
         );
     }
@@ -785,7 +790,12 @@ impl MultiWorkspace {
         _cx: &mut Context<Self>,
     ) {
         let mut restored: Vec<ProjectGroupState> = Vec::new();
-        for SerializedProjectGroupState { key, expanded } in groups {
+        for SerializedProjectGroupState {
+            key,
+            expanded,
+            entry_order,
+        } in groups
+        {
             if key.path_list().paths().is_empty() {
                 continue;
             }
@@ -796,6 +806,7 @@ impl MultiWorkspace {
                 key,
                 expanded,
                 last_active_workspace: None,
+                entry_order,
             });
         }
         for existing in std::mem::take(&mut self.project_groups) {
@@ -861,6 +872,39 @@ impl MultiWorkspace {
         for group in &mut self.project_groups {
             group.expanded = expanded;
         }
+    }
+
+    /// Returns the manual ordering of a project group's sidebar entries (opaque
+    /// entry id key-strings). Empty means the group has no manual order and is
+    /// shown by recency.
+    pub fn group_entry_order(&self, key: &ProjectGroupKey) -> &[String] {
+        self.project_groups
+            .iter()
+            .find(|group| group.key == *key)
+            .map(|group| group.entry_order.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Replaces the manual entry ordering for a project group. Returns `true`
+    /// if the order actually changed (and was persisted). Used by the sidebar
+    /// when the user drag-reorders threads/terminals within a group.
+    pub fn set_group_entry_order(
+        &mut self,
+        key: &ProjectGroupKey,
+        order: Vec<String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(group) = self.project_groups.iter_mut().find(|group| group.key == *key) else {
+            return false;
+        };
+        if group.entry_order == order {
+            return false;
+        }
+        group.entry_order = order;
+        cx.emit(MultiWorkspaceEvent::ProjectGroupsChanged);
+        self.serialize(cx);
+        cx.notify();
+        true
     }
 
     pub fn move_project_group_up(&mut self, key: &ProjectGroupKey, cx: &mut Context<Self>) -> bool {
@@ -1646,6 +1690,7 @@ impl MultiWorkspace {
                                 crate::persistence::model::SerializedProjectGroup::from_group(
                                     &group.key,
                                     group.expanded,
+                                    group.entry_order.clone(),
                                 )
                             })
                             .collect::<Vec<_>>(),
@@ -1843,6 +1888,7 @@ impl MultiWorkspace {
             key: group.key,
             expanded: group.expanded,
             last_active_workspace: None,
+            entry_order: Vec::new(),
         });
     }
 

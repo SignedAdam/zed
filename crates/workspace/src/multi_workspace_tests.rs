@@ -1067,3 +1067,69 @@ async fn test_remove_project_group_with_remote_neighbor_does_not_create_local_wo
         }
     });
 }
+
+#[gpui::test]
+async fn test_set_group_entry_order(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    let project = Project::test(fs, [], cx).await;
+
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+
+    let key = ProjectGroupKey::new(None, PathList::new(&[PathBuf::from("/project_a")]));
+    multi_workspace.update(cx, |mw, _cx| {
+        mw.test_add_project_group(ProjectGroup {
+            key: key.clone(),
+            workspaces: Vec::new(),
+            expanded: true,
+        });
+    });
+
+    // A fresh group has no manual entry order.
+    multi_workspace.read_with(cx, |mw, _cx| {
+        assert!(mw.group_entry_order(&key).is_empty());
+    });
+
+    // Setting an order reports a change and is read back verbatim.
+    let order = vec!["t1".to_string(), "t2".to_string(), "x1".to_string()];
+    let changed =
+        multi_workspace.update(cx, |mw, cx| mw.set_group_entry_order(&key, order.clone(), cx));
+    assert!(changed, "setting a new order should report a change");
+    multi_workspace.read_with(cx, |mw, _cx| {
+        assert_eq!(mw.group_entry_order(&key), order.as_slice());
+    });
+
+    // Setting the identical order again is a no-op.
+    let changed =
+        multi_workspace.update(cx, |mw, cx| mw.set_group_entry_order(&key, order.clone(), cx));
+    assert!(!changed, "setting the same order should be a no-op");
+
+    // An unknown group key changes nothing.
+    let unknown = ProjectGroupKey::new(None, PathList::new(&[PathBuf::from("/nope")]));
+    let changed = multi_workspace.update(cx, |mw, cx| {
+        mw.set_group_entry_order(&unknown, vec!["z".to_string()], cx)
+    });
+    assert!(!changed, "an unknown key should not set any order");
+}
+
+#[gpui::test]
+async fn test_serialized_project_group_round_trips_entry_order(_cx: &mut TestAppContext) {
+    use crate::persistence::model::SerializedProjectGroup;
+
+    let key = ProjectGroupKey::new(None, PathList::new(&[PathBuf::from("/project_a")]));
+    let order = vec!["t1".to_string(), "x2".to_string(), "t3".to_string()];
+
+    let serialized = SerializedProjectGroup::from_group(&key, true, order.clone());
+    let json = serde_json::to_string(&serialized).unwrap();
+    let parsed: SerializedProjectGroup = serde_json::from_str(&json).unwrap();
+    let restored = parsed.into_restored_state();
+
+    assert_eq!(restored.key, key);
+    assert_eq!(restored.entry_order, order);
+
+    // Older persisted data without the field deserializes to an empty order.
+    let legacy = r#"{"path_list":{"paths":"/project_a","order":"0"},"location":"Local","expanded":true}"#;
+    let parsed_legacy: SerializedProjectGroup = serde_json::from_str(legacy).unwrap();
+    assert!(parsed_legacy.into_restored_state().entry_order.is_empty());
+}
