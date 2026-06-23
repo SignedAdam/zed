@@ -72,6 +72,10 @@ pub struct SerializedProjectGroup {
     /// key-strings (thread/terminal ids). Empty means "order by recency".
     #[serde(default)]
     pub entry_order: Vec<String>,
+    /// A user-chosen display name overriding the derived one. `None` falls back
+    /// to the name derived from the group's paths.
+    #[serde(default)]
+    pub custom_name: Option<String>,
 }
 
 fn default_expanded() -> bool {
@@ -79,7 +83,12 @@ fn default_expanded() -> bool {
 }
 
 impl SerializedProjectGroup {
-    pub fn from_group(key: &ProjectGroupKey, expanded: bool, entry_order: Vec<String>) -> Self {
+    pub fn from_group(
+        key: &ProjectGroupKey,
+        expanded: bool,
+        entry_order: Vec<String>,
+        custom_name: Option<String>,
+    ) -> Self {
         Self {
             path_list: key.path_list().serialize(),
             location: match key.host() {
@@ -88,6 +97,7 @@ impl SerializedProjectGroup {
             },
             expanded,
             entry_order,
+            custom_name,
         }
     }
 
@@ -101,6 +111,7 @@ impl SerializedProjectGroup {
             key: ProjectGroupKey::new(host, path_list),
             expanded: self.expanded,
             entry_order: self.entry_order,
+            custom_name: self.custom_name,
         }
     }
 }

@@ -276,6 +276,7 @@ pub struct SerializedProjectGroupState {
     pub key: ProjectGroupKey,
     pub expanded: bool,
     pub entry_order: Vec<String>,
+    pub custom_name: Option<String>,
 }
 
 #[derive(Clone)]
@@ -286,6 +287,9 @@ pub struct ProjectGroupState {
     /// Manual ordering of this group's sidebar entries, as opaque entry id
     /// key-strings (thread/terminal ids). Empty means "order by recency".
     pub entry_order: Vec<String>,
+    /// A user-chosen display name overriding the derived one. `None` falls back
+    /// to the name derived from the group's paths.
+    pub custom_name: Option<String>,
 }
 
 pub struct MultiWorkspace {
@@ -654,6 +658,7 @@ impl MultiWorkspace {
                 expanded: true,
                 last_active_workspace: None,
                 entry_order: Vec::new(),
+                custom_name: None,
             },
         );
     }
@@ -794,6 +799,7 @@ impl MultiWorkspace {
             key,
             expanded,
             entry_order,
+            custom_name,
         } in groups
         {
             if key.path_list().paths().is_empty() {
@@ -807,6 +813,7 @@ impl MultiWorkspace {
                 expanded,
                 last_active_workspace: None,
                 entry_order,
+                custom_name,
             });
         }
         for existing in std::mem::take(&mut self.project_groups) {
@@ -901,6 +908,28 @@ impl MultiWorkspace {
             return false;
         }
         group.entry_order = order;
+        cx.emit(MultiWorkspaceEvent::ProjectGroupsChanged);
+        self.serialize(cx);
+        cx.notify();
+        true
+    }
+
+    /// Sets (or clears, with `None`) a project group's custom display name.
+    /// Returns `true` if the name actually changed (and was persisted). Used by
+    /// the sidebar's rename affordance.
+    pub fn set_group_custom_name(
+        &mut self,
+        key: &ProjectGroupKey,
+        custom_name: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(group) = self.project_groups.iter_mut().find(|group| group.key == *key) else {
+            return false;
+        };
+        if group.custom_name == custom_name {
+            return false;
+        }
+        group.custom_name = custom_name;
         cx.emit(MultiWorkspaceEvent::ProjectGroupsChanged);
         self.serialize(cx);
         cx.notify();
@@ -1720,6 +1749,7 @@ impl MultiWorkspace {
                                     &group.key,
                                     group.expanded,
                                     group.entry_order.clone(),
+                                    group.custom_name.clone(),
                                 )
                             })
                             .collect::<Vec<_>>(),
@@ -1918,6 +1948,7 @@ impl MultiWorkspace {
             expanded: group.expanded,
             last_active_workspace: None,
             entry_order: Vec::new(),
+            custom_name: None,
         });
     }
 

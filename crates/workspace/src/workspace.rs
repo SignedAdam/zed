@@ -9323,6 +9323,7 @@ pub async fn apply_restored_multiworkspace_state(
                 key,
                 expanded,
                 entry_order,
+                custom_name,
             } = serialized.into_restored_state();
             if key.path_list().paths().is_empty() {
                 continue;
@@ -9345,6 +9346,7 @@ pub async fn apply_restored_multiworkspace_state(
                     key: resolved,
                     expanded,
                     entry_order,
+                    custom_name,
                 });
             }
         }

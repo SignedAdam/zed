@@ -1240,7 +1240,7 @@ async fn test_serialized_project_group_round_trips_entry_order(_cx: &mut TestApp
     let key = ProjectGroupKey::new(None, PathList::new(&[PathBuf::from("/project_a")]));
     let order = vec!["t1".to_string(), "x2".to_string(), "t3".to_string()];
 
-    let serialized = SerializedProjectGroup::from_group(&key, true, order.clone());
+    let serialized = SerializedProjectGroup::from_group(&key, true, order.clone(), None);
     let json = serde_json::to_string(&serialized).unwrap();
     let parsed: SerializedProjectGroup = serde_json::from_str(&json).unwrap();
     let restored = parsed.into_restored_state();
@@ -1252,4 +1252,82 @@ async fn test_serialized_project_group_round_trips_entry_order(_cx: &mut TestApp
     let legacy = r#"{"path_list":{"paths":"/project_a","order":"0"},"location":"Local","expanded":true}"#;
     let parsed_legacy: SerializedProjectGroup = serde_json::from_str(legacy).unwrap();
     assert!(parsed_legacy.into_restored_state().entry_order.is_empty());
+}
+
+#[gpui::test]
+async fn test_set_group_custom_name(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    let project = Project::test(fs, [], cx).await;
+
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+
+    let key = ProjectGroupKey::new(None, PathList::new(&[PathBuf::from("/project_a")]));
+    multi_workspace.update(cx, |mw, _cx| {
+        mw.test_add_project_group(ProjectGroup {
+            key: key.clone(),
+            workspaces: Vec::new(),
+            expanded: true,
+        });
+    });
+
+    // A fresh group has no custom name.
+    multi_workspace.read_with(cx, |mw, _cx| {
+        assert!(mw.group_state_by_key(&key).unwrap().custom_name.is_none());
+    });
+
+    // Setting a name reports a change and is read back.
+    let changed = multi_workspace.update(cx, |mw, cx| {
+        mw.set_group_custom_name(&key, Some("My Project".to_string()), cx)
+    });
+    assert!(changed, "setting a new name should report a change");
+    multi_workspace.read_with(cx, |mw, _cx| {
+        assert_eq!(
+            mw.group_state_by_key(&key).unwrap().custom_name.as_deref(),
+            Some("My Project")
+        );
+    });
+
+    // Setting the same name is a no-op.
+    let changed = multi_workspace.update(cx, |mw, cx| {
+        mw.set_group_custom_name(&key, Some("My Project".to_string()), cx)
+    });
+    assert!(!changed, "setting the same name should be a no-op");
+
+    // Clearing reverts to no custom name.
+    let changed =
+        multi_workspace.update(cx, |mw, cx| mw.set_group_custom_name(&key, None, cx));
+    assert!(changed, "clearing a name should report a change");
+    multi_workspace.read_with(cx, |mw, _cx| {
+        assert!(mw.group_state_by_key(&key).unwrap().custom_name.is_none());
+    });
+
+    // An unknown key changes nothing.
+    let unknown = ProjectGroupKey::new(None, PathList::new(&[PathBuf::from("/nope")]));
+    let changed = multi_workspace.update(cx, |mw, cx| {
+        mw.set_group_custom_name(&unknown, Some("x".to_string()), cx)
+    });
+    assert!(!changed, "an unknown key should not set any name");
+}
+
+#[gpui::test]
+async fn test_serialized_project_group_round_trips_custom_name(_cx: &mut TestAppContext) {
+    use crate::persistence::model::SerializedProjectGroup;
+
+    let key = ProjectGroupKey::new(None, PathList::new(&[PathBuf::from("/project_a")]));
+
+    let serialized =
+        SerializedProjectGroup::from_group(&key, true, Vec::new(), Some("Renamed".to_string()));
+    let json = serde_json::to_string(&serialized).unwrap();
+    let parsed: SerializedProjectGroup = serde_json::from_str(&json).unwrap();
+    let restored = parsed.into_restored_state();
+
+    assert_eq!(restored.key, key);
+    assert_eq!(restored.custom_name.as_deref(), Some("Renamed"));
+
+    // Older persisted data without the field deserializes to no custom name.
+    let legacy = r#"{"path_list":{"paths":"/project_a","order":"0"},"location":"Local","expanded":true}"#;
+    let parsed_legacy: SerializedProjectGroup = serde_json::from_str(legacy).unwrap();
+    assert!(parsed_legacy.into_restored_state().custom_name.is_none());
 }
