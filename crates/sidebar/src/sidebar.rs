@@ -28,7 +28,8 @@ use feature_flags::{
     AgentThreadWorktreeLabel, AgentThreadWorktreeLabelFlag, FeatureFlag, FeatureFlagAppExt as _,
 };
 use gpui::{
-    Action as _, AnyElement, App, ClickEvent, Context, DismissEvent, Entity, EntityId, FocusHandle,
+    Action as _, AnimationExt as _, AnyElement, App, ClickEvent, Context, DismissEvent, Entity,
+    EntityId, FocusHandle,
     Focusable, KeyContext, ListState, Modifiers, Pixels, Render, SharedString, Task, TaskExt,
     WeakEntity, Window, WindowBackgroundAppearance, WindowHandle, linear_color_stop,
     linear_gradient, list, prelude::*, px,
@@ -104,6 +105,9 @@ gpui::actions!(
 const DEFAULT_WIDTH: Pixels = px(300.0);
 const MIN_WIDTH: Pixels = px(200.0);
 const MAX_WIDTH: Pixels = px(800.0);
+/// How long the project-rename confirm button animates out before the rename is
+/// committed.
+const RENAME_CONFIRM_ANIMATION: std::time::Duration = std::time::Duration::from_millis(150);
 
 #[derive(Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum SerializedSidebarView {
@@ -771,6 +775,7 @@ pub struct Sidebar {
     focus_handle: FocusHandle,
     filter_editor: Entity<Editor>,
     thread_rename_editor: Entity<Editor>,
+    project_rename_editor: Entity<Editor>,
     list_state: ListState,
     contents: SidebarContents,
     /// The index of the list item that currently has the keyboard focus
@@ -781,6 +786,10 @@ pub struct Sidebar {
     active_entry: Option<ActiveEntry>,
     hovered_thread_index: Option<usize>,
     renaming_thread_id: Option<ThreadId>,
+    renaming_project_key: Option<ProjectGroupKey>,
+    /// True while the project-rename confirm button plays its exit animation,
+    /// just before the rename is committed.
+    project_rename_confirming: bool,
     /// Threads in the database-backed regeneration path need their own loading
     /// state because they do not have a live `agent::Thread` to report it.
     regenerating_titles: HashSet<ThreadId>,
@@ -843,6 +852,7 @@ impl Sidebar {
             editor
         });
         let thread_rename_editor = cx.new(|cx| Editor::single_line(window, cx));
+        let project_rename_editor = cx.new(|cx| Editor::single_line(window, cx));
 
         cx.subscribe_in(
             &multi_workspace,
@@ -881,6 +891,19 @@ impl Sidebar {
             window,
             |this, title_editor, event, window, cx| {
                 this.handle_thread_rename_editor_event(title_editor, event, window, cx);
+            },
+        )
+        .detach();
+
+        cx.subscribe_in(
+            &project_rename_editor,
+            window,
+            |this, _editor, event, window, cx| {
+                // Enter/Esc are handled by capture_action on the header editor;
+                // clicking away commits whatever was typed.
+                if let editor::EditorEvent::Blurred = event {
+                    this.finish_project_rename(true, window, cx);
+                }
             },
         )
         .detach();
@@ -926,12 +949,15 @@ impl Sidebar {
             focus_handle,
             filter_editor,
             thread_rename_editor,
+            project_rename_editor,
             list_state: ListState::new(0, gpui::ListAlignment::Top, px(1000.)),
             contents: SidebarContents::default(),
             selection: None,
             active_entry: None,
             hovered_thread_index: None,
             renaming_thread_id: None,
+            renaming_project_key: None,
+            project_rename_confirming: false,
             regenerating_titles: HashSet::new(),
             suppress_next_rename_edit: false,
 
@@ -1572,7 +1598,12 @@ impl Sidebar {
                 continue;
             }
 
-            let label = group_key.display_name(&path_detail_map);
+            // A user-chosen custom name overrides the derived display name.
+            let label = mw
+                .group_state_by_key(group_key)
+                .and_then(|state| state.custom_name.clone())
+                .map(SharedString::from)
+                .unwrap_or_else(|| group_key.display_name(&path_detail_map));
 
             let is_collapsed = self.is_group_collapsed(group_key, cx);
             let should_load_threads = !is_collapsed || !query.is_empty();
@@ -2290,6 +2321,32 @@ impl Sidebar {
         )
     }
 
+    /// The "press Enter to save" button shown at the right of the rename editor.
+    /// While committing it fades smoothly out, just before the name is saved.
+    fn render_rename_confirm_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        let button = IconButton::new("confirm-project-rename", IconName::Return)
+            .icon_size(IconSize::Small)
+            .icon_color(Color::Muted)
+            .tooltip(Tooltip::text("Save name"))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.confirm_project_rename(window, cx);
+            }));
+
+        if self.project_rename_confirming {
+            div()
+                .child(button)
+                .with_animation(
+                    "project-rename-confirm-out",
+                    gpui::Animation::new(RENAME_CONFIRM_ANIMATION)
+                        .with_easing(gpui::ease_out_quint()),
+                    |this, delta| this.opacity(1.0 - delta),
+                )
+                .into_any_element()
+        } else {
+            button.into_any_element()
+        }
+    }
+
     fn render_project_header(
         &self,
         ix: usize,
@@ -2328,7 +2385,36 @@ impl Sidebar {
         let opaque_window =
             cx.theme().window_background_appearance() == WindowBackgroundAppearance::Opaque;
 
-        let label = if highlight_positions.is_empty() {
+        // Only the in-list header hosts the rename editor; the sticky header
+        // would render the same editor entity twice in one frame.
+        let is_renaming = !is_sticky && self.renaming_project_key.as_ref() == Some(key);
+        let label = if is_renaming {
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .gap_1()
+                .capture_action(cx.listener(
+                    |this, _: &editor::actions::Newline, window, cx| {
+                        this.confirm_project_rename(window, cx);
+                    },
+                ))
+                .on_action(cx.listener(|this, _: &Confirm, window, cx| {
+                    this.confirm_project_rename(window, cx);
+                }))
+                .on_action(cx.listener(
+                    |this, _: &editor::actions::Cancel, window, cx| {
+                        this.finish_project_rename(false, window, cx);
+                    },
+                ))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .child(self.project_rename_editor.clone()),
+                )
+                .child(self.render_rename_confirm_button(cx))
+                .into_any_element()
+        } else if highlight_positions.is_empty() {
             Label::new(label.clone())
                 .when(!is_active, |this| this.color(Color::Muted))
                 .when(!opaque_window, |this| this.truncate())
@@ -2432,7 +2518,7 @@ impl Sidebar {
                             },
                         )
                     })
-                    .when(!has_filter, |this| {
+                    .when(!has_filter && !is_renaming, |this| {
                         this.child(
                             div()
                                 .when(!is_focused, |this| this.visible_on_hover(&group_name))
@@ -2444,26 +2530,28 @@ impl Sidebar {
                         )
                     }),
             )
-            .children(opaque_window.then(|| gradient_overlay()))
-            .child(
-                h_flex()
-                    .gap_px()
-                    .pr_1p5()
-                    .children(opaque_window.then(|| gradient_overlay()))
-                    .child(self.render_new_thread_button(ix, id_prefix, key, &group_name, cx))
-                    .child(self.render_project_header_ellipsis_menu(
-                        ix,
-                        id_prefix,
-                        key,
-                        is_active,
-                        has_threads,
-                        &group_name,
-                        cx,
-                    ))
-                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    }),
-            )
+            .children((opaque_window && !is_renaming).then(|| gradient_overlay()))
+            .when(!is_renaming, |this| {
+                this.child(
+                    h_flex()
+                        .gap_px()
+                        .pr_1p5()
+                        .children(opaque_window.then(|| gradient_overlay()))
+                        .child(self.render_new_thread_button(ix, id_prefix, key, &group_name, cx))
+                        .child(self.render_project_header_ellipsis_menu(
+                            ix,
+                            id_prefix,
+                            key,
+                            is_active,
+                            has_threads,
+                            &group_name,
+                            cx,
+                        ))
+                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        }),
+                )
+            })
             .on_mouse_down(gpui::MouseButton::Right, {
                 let menu_handle = self
                     .project_header_menu_handles
@@ -3135,6 +3223,20 @@ impl Sidebar {
                                 )
                         });
 
+                        let rename_key = project_group_key.clone();
+                        let rename_sidebar = this_for_menu.clone();
+                        let rename_weak_menu = weak_menu.clone();
+                        let menu = menu.separator().entry("Rename", None, move |window, cx| {
+                            rename_sidebar
+                                .update(cx, |sidebar, cx| {
+                                    sidebar.start_renaming_project(rename_key.clone(), window, cx);
+                                })
+                                .ok();
+                            rename_weak_menu
+                                .update(cx, |_, cx| cx.emit(DismissEvent))
+                                .ok();
+                        });
+
                         let project_group_key = project_group_key.clone();
                         let remove_multi_workspace = multi_workspace.clone();
                         menu.separator().entry("Remove", None, move |window, cx| {
@@ -3281,11 +3383,16 @@ impl Sidebar {
             .focus_handle(cx)
             .is_focused(window);
 
+        let is_renaming_project = self
+            .project_rename_editor
+            .focus_handle(cx)
+            .is_focused(window);
+
         let identifier = if self.filter_editor.focus_handle(cx).is_focused(window)
             || is_archived_search_focused
         {
             "searching"
-        } else if is_renaming_thread {
+        } else if is_renaming_thread || is_renaming_project {
             "editing"
         } else {
             "not_searching"
@@ -3472,6 +3579,80 @@ impl Sidebar {
         self.focus_handle.focus(window, cx);
         self.update_entries(cx);
         true
+    }
+
+    fn start_renaming_project(
+        &mut self,
+        key: ProjectGroupKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Seed the editor with the name currently shown for this group.
+        let current_name = self
+            .contents
+            .entries
+            .iter()
+            .find_map(|entry| match entry {
+                ListEntry::ProjectHeader {
+                    key: header_key,
+                    label,
+                    ..
+                } if *header_key == key => Some(label.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        self.renaming_project_key = Some(key);
+        self.project_rename_editor.update(cx, |editor, cx| {
+            editor.set_text(current_name, window, cx);
+            editor.select_all(&editor::actions::SelectAll, window, cx);
+            editor.focus_handle(cx).focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Commits (or, with `commit == false`, discards) an in-progress project
+    /// rename. An empty name clears the custom name, reverting to the derived
+    /// one. Idempotent: the first call takes `renaming_project_key`, so the
+    /// follow-up `Blurred` event after refocusing is a no-op.
+    /// Begins committing an in-progress project rename: flips the confirm button
+    /// into its exit animation, then commits once the animation finishes. A
+    /// no-op while an animation is already running, so repeated Enter presses
+    /// don't stack.
+    fn confirm_project_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.renaming_project_key.is_none() || self.project_rename_confirming {
+            return;
+        }
+        self.project_rename_confirming = true;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(RENAME_CONFIRM_ANIMATION)
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                this.finish_project_rename(true, window, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn finish_project_rename(&mut self, commit: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(key) = self.renaming_project_key.take() else {
+            return;
+        };
+        self.project_rename_confirming = false;
+        if commit
+            && let Some(multi_workspace) = self.multi_workspace.upgrade()
+        {
+            let name = self.project_rename_editor.read(cx).text(cx);
+            let name = name.trim();
+            let custom_name = (!name.is_empty()).then(|| name.to_string());
+            multi_workspace.update(cx, |multi_workspace, cx| {
+                multi_workspace.set_group_custom_name(&key, custom_name, cx);
+            });
+        }
+        self.focus_handle.focus(window, cx);
+        self.update_entries(cx);
     }
 
     fn editor_move_down(&mut self, _: &MoveDown, window: &mut Window, cx: &mut Context<Self>) {

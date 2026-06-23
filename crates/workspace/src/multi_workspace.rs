@@ -275,6 +275,7 @@ pub struct ProjectGroup {
 pub struct SerializedProjectGroupState {
     pub key: ProjectGroupKey,
     pub expanded: bool,
+    pub custom_name: Option<String>,
 }
 
 #[derive(Clone)]
@@ -282,6 +283,9 @@ pub struct ProjectGroupState {
     pub key: ProjectGroupKey,
     pub expanded: bool,
     pub last_active_workspace: Option<WeakEntity<Workspace>>,
+    /// A user-chosen display name overriding the derived one. `None` falls back
+    /// to the name derived from the group's paths.
+    pub custom_name: Option<String>,
 }
 
 pub struct MultiWorkspace {
@@ -649,6 +653,7 @@ impl MultiWorkspace {
                 key,
                 expanded: true,
                 last_active_workspace: None,
+                custom_name: None,
             },
         );
     }
@@ -785,7 +790,12 @@ impl MultiWorkspace {
         _cx: &mut Context<Self>,
     ) {
         let mut restored: Vec<ProjectGroupState> = Vec::new();
-        for SerializedProjectGroupState { key, expanded } in groups {
+        for SerializedProjectGroupState {
+            key,
+            expanded,
+            custom_name,
+        } in groups
+        {
             if key.path_list().paths().is_empty() {
                 continue;
             }
@@ -796,6 +806,7 @@ impl MultiWorkspace {
                 key,
                 expanded,
                 last_active_workspace: None,
+                custom_name,
             });
         }
         for existing in std::mem::take(&mut self.project_groups) {
@@ -861,6 +872,28 @@ impl MultiWorkspace {
         for group in &mut self.project_groups {
             group.expanded = expanded;
         }
+    }
+
+    /// Sets (or clears, with `None`) a project group's custom display name.
+    /// Returns `true` if the name actually changed (and was persisted). Used by
+    /// the sidebar's rename affordance.
+    pub fn set_group_custom_name(
+        &mut self,
+        key: &ProjectGroupKey,
+        custom_name: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(group) = self.project_groups.iter_mut().find(|group| group.key == *key) else {
+            return false;
+        };
+        if group.custom_name == custom_name {
+            return false;
+        }
+        group.custom_name = custom_name;
+        cx.emit(MultiWorkspaceEvent::ProjectGroupsChanged);
+        self.serialize(cx);
+        cx.notify();
+        true
     }
 
     pub fn move_project_group_up(&mut self, key: &ProjectGroupKey, cx: &mut Context<Self>) -> bool {
@@ -1646,6 +1679,7 @@ impl MultiWorkspace {
                                 crate::persistence::model::SerializedProjectGroup::from_group(
                                     &group.key,
                                     group.expanded,
+                                    group.custom_name.clone(),
                                 )
                             })
                             .collect::<Vec<_>>(),
@@ -1843,6 +1877,7 @@ impl MultiWorkspace {
             key: group.key,
             expanded: group.expanded,
             last_active_workspace: None,
+            custom_name: None,
         });
     }
 
